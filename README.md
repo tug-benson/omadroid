@@ -37,8 +37,11 @@ The last used WiFi IP and mode are remembered between sessions.
 ## 🔒 Security
 
 - **USB is the default transport** (most secure — no network traffic).
-- **WiFi is opt-in** and must be enabled manually in the panel. It uses the
-  standard ADB TCP/IP port `5555`.
+- **WiFi is opt-in** and must be enabled manually in the panel. With Android's
+  **Wireless debugging** (Android 11+) the link is TLS on a random port that the
+  plugin discovers over mDNS; nothing is left listening when you turn it off.
+  The classic `adb tcpip 5555` path is plaintext and stays open on every network
+  the phone joins until it reboots. Prefer Wireless debugging where available.
 - **No network server.** The plugin does not bind any HTTP/TCP listener; the
   preview is a local screenshot file read from a private per-user directory. The
   previous HLS live-streaming feature has been removed.
@@ -78,22 +81,33 @@ The last used WiFi IP and mode are remembered between sessions.
 
 **On the phone:**
 - Enable **Developer options** (Settings → About phone → tap *Build number* 7 times).
-- Enable **USB debugging** (Settings → Developer options). This is required for
-  ADB/scrcpy to talk to the phone at all — nothing works without it.
-- On Android 11+, also enable **Wireless debugging** if you plan to use WiFi mode
-  without the USB bootstrap.
+- Enable **USB debugging** (Settings → Developer options) for USB mode, or
+  **Wireless debugging** (Android 11+) for WiFi mode. ADB/scrcpy cannot talk to
+  the phone without one of them.
 - Accept the ADB authorization prompt on first USB connection.
 
-**WiFi mode (optional — less secure than USB):**
+**WiFi mode (optional):**
 - The phone and the computer must be on the **same Wi-Fi network**.
+- Use a **stable IP** (static lease or DHCP reservation) so the IP does not
+  change between sessions. If it changes, just update the IP field in the panel.
+
+*Wireless debugging (Android 11+, recommended):*
+- Pair once: on the phone open Developer options → Wireless debugging →
+  **Pair device with pairing code**, then on the computer run
+  `adb pair <ip>:<pairing port> <code>` with the port and code shown there.
+- Enter the phone IP in the panel and click **Connect**. The phone advertises
+  its current debugging port over mDNS and the plugin connects to it, so you
+  never need to type the port (it changes every time Wireless debugging is
+  switched on). Needs an `adb` built with mDNS support (`adb mdns check`);
+  if yours lacks it, type `ip:port` from the Wireless debugging screen instead.
+- To stop the phone forgetting the pairing after a week without contact,
+  enable Developer options → **Disable adb authorization timeout**.
+
+*Classic ADB over TCP (any Android, less secure):*
 - For the **first** WiFi connection, keep the phone plugged in over USB: the
   plugin enables ADB-over-TCP (`adb tcpip 5555`) through the USB link, then
   switches to WiFi. After that you can unplug and reconnect over WiFi using
   only the phone IP.
-- Use a **stable IP** (static lease or DHCP reservation) so the IP does not
-  change between sessions. If it changes, just update the IP field in the panel.
-- If your phone runs Android 11+, you can also pair via **Wireless debugging**
-  (Settings → Developer options) instead of the USB bootstrap.
 
 **Quality (optional):** Omadroid already launches scrcpy with good defaults
 (`--max-size 1080 --video-bit-rate 16M --max-fps 60`). To override or add
@@ -199,13 +213,15 @@ Settings (WiFi IP, max size, mode) are persisted to
 - The widget only lists devices shown by `adb devices` as `device`.
 
 **WiFi mode won't connect:**
-- The **first** WiFi connection must happen while the phone is plugged in over
-  USB (the plugin runs `adb tcpip 5555` through the USB link). After that, WiFi
-  works on its own.
 - Check the IP is correct and the phone is on the **same network** as the PC.
-- On Android 11+, you can instead pair via **Wireless debugging** (Developer
-  options) so no USB bootstrap is needed.
-- Manually verify with: `adb connect <ip>:5555`.
+- Wireless debugging: make sure it is switched on (Android turns it off on
+  reboot and when leaving the Wi-Fi network), check the phone shows up in
+  `adb mdns services`, and if the status says "pair the phone first" re-run
+  `adb pair` — the phone drops the pairing after 7 days without contact unless
+  the authorization timeout is disabled.
+- Classic TCP: the **first** connection must happen while the phone is plugged
+  in over USB (the plugin runs `adb tcpip 5555` through the USB link). Manually
+  verify with: `adb connect <ip>:5555`.
 
 **Preview is blank / "Preview unavailable":**
 - The screen may be off — click **Wake** to turn it on.

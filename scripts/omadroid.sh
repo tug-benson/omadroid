@@ -3,11 +3,11 @@
 #
 # Subcommands:
 #   status [--serial S]              -> JSON {connected, ip, model, battery}
-#   connect [--wifi] [--ip IP]       -> JSON status (USB first, optional WiFi)
+#   connect [--wifi] [--ip IP[:PORT]] -> JSON status (USB first, optional WiFi)
 #   wake [--serial S]                -> wake the device screen (keyevent WAKEUP)
 #   disconnect                       -> close only the scrcpy child we launched
 #   preview <outfile> [--serial S]   -> write a PNG screenshot to <outfile>
-#   open [--serial S|--wifi --ip IP] -> launch the interactive scrcpy window
+#   open [--serial S|--wifi --ip IP[:PORT]] -> launch the interactive scrcpy window
 #   devices                          -> JSON array of {serial, transport, model}
 #   save [dest]                     -> copy the current preview PNG to <dest>
 #   brightness [up|down|set N]       -> adjust screen brightness (0-255)
@@ -85,7 +85,16 @@ valid_ip() {
   local o1 o2 o3 o4
   IFS=. read -r o1 o2 o3 o4 _ <<< "${1%%:*}"
   for o in "$o1" "$o2" "$o3" "$o4"; do [ "$o" -le 255 ] || return 1; done
+  case "$1" in *:*) [ "${1##*:}" -le 65535 ] || return 1 ;; esac
   return 0
+}
+
+# IP or IP:PORT -> IP:PORT, adding the classic ADB port only when none was given.
+wifi_target() {
+  case "$1" in
+    *:*) printf '%s' "$1" ;;
+    *)   printf '%s:%s' "$1" "$ADB_PORT" ;;
+  esac
 }
 
 coerce_serial() {
@@ -126,6 +135,17 @@ usb_device() {
 wifi_device() {
   adbw devices 2>/dev/null | head -c 65536 | awk 'NR>1 && $2=="device"' | grep ':' | awk '{print $1}' | grep -E '^[A-Za-z0-9._:/-]+$' | head -1
 }
+# Serial of the connected WiFi device at this IP, whatever port it uses.
+wifi_device_at() {
+  adbw devices 2>/dev/null | head -c 65536 | awk -v h="$1" 'NR>1 && $2=="device" && index($1, h ":")==1 {print $1; exit}'
+}
+# IP:PORT advertised over mDNS by Android's Wireless debugging (random TLS port)
+# for this IP. Empty when nothing is advertised or adb was built without mDNS.
+tls_endpoint_at() {
+  adbw mdns services 2>/dev/null | head -c 65536 \
+    | awk -v h="$1" '$2=="_adb-tls-connect._tcp" && index($3, h ":")==1 {print $3; exit}' \
+    | grep -E '^[0-9.]+:[0-9]{1,5}$'
+}
 any_device() {
   local u w
   u=$(usb_device); [ -n "$u" ] && { printf '%s' "$u"; return; }
@@ -147,7 +167,7 @@ take_serial() {
 emit_status_json() {
   local connected="$1" ip="$2" dev="$3" model="" battery="" w="" h=""
   [ -z "$dev" ] && dev="$ip"
-  [ "$connected" = "wifi" ] && dev="$ip:$ADB_PORT"
+  [ "$connected" = "wifi" ] && dev=$(wifi_target "$dev")
   if [ -n "$dev" ] && valid_serial "$dev"; then
     model=$(adbw -s "$dev" shell getprop ro.product.model 2>/dev/null | head -c 128 | tr -d '\r')
     battery=$(adbw -s "$dev" shell dumpsys battery 2>/dev/null | head -c 4096 | grep -i "level:" | grep -oE '[0-9]+' | head -1)
@@ -171,6 +191,13 @@ cmd_status() {
   emit_status_json "$transport" "$ip" "$target"
 }
 
+# Status of the WiFi phone at this IP, not whichever device status would pick
+# (it prefers USB). Falls back to the general status when it is not connected.
+wifi_status_at() {
+  local s; s=$(wifi_device_at "$1")
+  if [ -n "$s" ]; then cmd_status --serial "$s"; else cmd_status; fi
+}
+
 cmd_connect() {
   local mode="usb" ip=""
   while [ $# -gt 0 ]; do
@@ -187,16 +214,34 @@ cmd_connect() {
     [ -z "$ip" ] && { printf '%s' '{"connected":"none","error":"WiFi IP required"}'; return; }
     valid_ip "$ip" || { printf '%s' '{"connected":"none","error":"Invalid WiFi IP"}'; return; }
     cfg_set wifi_ip "$ip"
-    if adbw connect "${ip}:${ADB_PORT}" 2>&1 | grep -qi connected; then
-      cmd_status; return
+    local host="${ip%%:*}" target
+    # Already connected at that address (e.g. through Wireless debugging)?
+    target=$(wifi_device_at "$host")
+    [ -n "$target" ] && { cmd_status --serial "$target"; return; }
+    # Wireless debugging (Android 11+) listens on a random TLS port that the
+    # phone advertises over mDNS. Prefer it; it never needs the plaintext 5555
+    # listener, so do not fall through to the tcpip bootstrap if it refuses.
+    case "$ip" in *:*) target="" ;; *) target=$(tls_endpoint_at "$host") ;; esac
+    if [ -n "$target" ]; then
+      if adbw connect "$target" 2>&1 | grep -qi connected; then
+        wifi_status_at "$host"; return
+      fi
+      printf '%s' '{"connected":"none","error":"Wireless debugging refused the connection; pair the phone first (adb pair)"}'
+      return
     fi
-    local u; u=$(usb_device)
+    target=$(wifi_target "$ip")
+    if adbw connect "$target" 2>&1 | grep -qi connected; then
+      wifi_status_at "$host"; return
+    fi
+    # Only bootstrap the classic port over USB. A typed port is most likely a
+    # Wireless debugging (TLS) port; tcpip would reopen it as plaintext.
+    local u=""; [ "${target##*:}" = "$ADB_PORT" ] && u=$(usb_device)
     if [ -n "$u" ]; then
       adbw -s "$u" tcpip "$ADB_PORT" >/dev/null 2>&1
       sleep 2
-      adbw connect "${ip}:${ADB_PORT}" >/dev/null 2>&1
+      adbw connect "$target" >/dev/null 2>&1
     fi
-    cmd_status; return
+    wifi_status_at "$host"; return
   fi
 
   local u; u=$(usb_device)
@@ -319,7 +364,7 @@ cmd_open() {
     echo '{"launched":true}'; return
   fi
   if [ "$mode" = "wifi" ] && [ -n "$ip" ] && valid_ip "$ip"; then
-    args+=("--tcpip=${ip}:${ADB_PORT}")
+    args+=("--tcpip=$(wifi_target "$ip")")
     setsid scrcpy "${args[@]}" >/dev/null 2>&1 &
     printf '%s' "$!" | io_write "$SCRCPY_PID_FILE"
     echo '{"launched":true}'; return
