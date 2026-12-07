@@ -69,7 +69,7 @@ The last used WiFi IP and mode are remembered between sessions.
 
 ---
 
-## 🛠️ Prerequisites
+## 🛠️ Dependencies (prerequisites)
 
 | Tool | Install (Arch / Omarchy) |
 |------|--------------------------|
@@ -235,7 +235,7 @@ Settings (WiFi IP, max size, mode) are persisted to
 
 ---
 
-## 🗑️ Uninstall
+## 🗑️ Removal (uninstall)
 
 ```sh
 omarchy plugin remove com.github.tug-benson.omadroid

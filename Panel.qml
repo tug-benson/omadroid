@@ -11,6 +11,10 @@ Panel {
 
   property var anchorItem: null
   property var hostWidget: null
+  property bool vertical: false
+  property string fixedEdge: "center"
+  property int barSize: Style.bar.sizeHorizontal
+  property bool underFullscreen: false
 
   // ── state ────────────────────────────────────────────────────────────────
   property string mode: "usb"            // "usb" | "wifi"
