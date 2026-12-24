@@ -5,10 +5,14 @@
 #   status [--serial S]              -> JSON {connected, ip, model, battery}
 #   connect [--wifi] [--ip IP[:PORT]] -> JSON status (USB first, optional WiFi)
 #   wake [--serial S]                -> wake the device screen (keyevent WAKEUP)
-#   disconnect                       -> close only the scrcpy child we launched
+#   disconnect [--serial S]          -> disconnect (one network device, or all) and
+#                                       close the scrcpy child we launched
 #   preview <outfile> [--serial S]   -> write a PNG screenshot to <outfile>
 #   open [--serial S|--wifi --ip IP[:PORT]] -> launch the interactive scrcpy window
-#   devices                          -> JSON array of {serial, transport, model}
+#   devices                          -> JSON array of {serial, transport, name, host}
+#   netlist                          -> JSON array of every network device: connected
+#                                       ones plus everything advertised over mDNS
+#   connect-net IP:PORT              -> connect to one advertised/typed endpoint, JSON status
 #   save [dest]                     -> copy the current preview PNG to <dest>
 #   brightness [up|down|set N]       -> adjust screen brightness (0-255)
 #   sysinfo [--serial S]             -> JSON {ram_*, cpu_load, storage_free, ssid, rssi}
@@ -16,6 +20,9 @@
 #   toggle <wifi|bt|data|airplane>   -> flip a connectivity setting
 #   config dump                      -> key=value lines (wifi_ip, max_size, mode)
 #   config set <k> <v>               -> persist a setting
+#   discover                         -> JSON {mdns, qrencode, connect[], pairing[]}
+#   pair-code IP:PORT                -> pair with the six-digit code read from stdin
+#   pair-qr                          -> JSON lines: QR matrix, then pairing progress
 #
 # Security model:
 #  * USB is the default transport. WiFi is opt-in and only used when the user
@@ -36,6 +43,9 @@ ADB_TIMEOUT=15
 IO="$SCRIPT_DIR/omadroid-io.py"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy"
 CONFIG_FILE="$CONFIG_DIR/omadroid.conf"
+# Model names of devices seen connected, "MDNS-ID=Model" per line, so a device
+# that is advertised but not connected can still be listed by name.
+NAMES_FILE="$CONFIG_DIR/omadroid-devices"
 
 # Per-user private runtime dir. XDG_RUNTIME_DIR is unique per user and 0700; we
 # require it and refuse to fall back to a shared location.
@@ -92,8 +102,8 @@ valid_ip() {
 # IP or IP:PORT -> IP:PORT, adding the classic ADB port only when none was given.
 wifi_target() {
   case "$1" in
-    *:*) printf '%s' "$1" ;;
-    *)   printf '%s:%s' "$1" "$ADB_PORT" ;;
+    *:*|*._tcp) printf '%s' "$1" ;;
+    *)          printf '%s:%s' "$1" "$ADB_PORT" ;;
   esac
 }
 
@@ -129,22 +139,60 @@ cfg_set() {
 }
 
 # ── device detection ────────────────────────────────────────────────────────────
+# A network device shows up either as ip:port (after `adb connect`) or, when
+# adb's own mDNS auto-connect picked up a paired phone, under its service name
+# "adb-SERIAL-xxxx._adb-tls-connect._tcp". Everything else is USB.
+is_net_serial() { case "$1" in *:*|*._tcp) return 0 ;; esac; return 1; }
+connected_serials() {
+  adbw devices 2>/dev/null | head -c 65536 | awk 'NR>1 && $2=="device" {print $1}' | grep -E '^[A-Za-z0-9._:/-]+$'
+}
+# IP address behind a network serial. A service name carries no address, and
+# mDNS stops answering for a phone that is already connected, so ask the phone.
+net_host() {
+  case "$1" in
+    *._tcp)
+      # </dev/null: adb shell would otherwise eat the stdin of a caller's read loop.
+      adbw -s "$1" shell ip -4 -o addr show scope global 2>/dev/null </dev/null | head -c 4096 | tr -d '\r' \
+        | awk '{sub(/\/.*/, "", $4); if ($2 ~ /^wlan/) {print $4; f=1; exit} if (!a) a=$4} END {if (!f && a) print a}' \
+        | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' ;;
+    *:*) printf '%s' "${1%:*}" ;;
+  esac
+}
 usb_device() {
-  adbw devices 2>/dev/null | head -c 65536 | awk 'NR>1 && $2=="device"' | grep -v ':' | awk '{print $1}' | grep -E '^[A-Za-z0-9._:/-]+$' | head -1
+  connected_serials | grep -v -E ':|\._tcp$' | head -1
 }
 wifi_device() {
-  adbw devices 2>/dev/null | head -c 65536 | awk 'NR>1 && $2=="device"' | grep ':' | awk '{print $1}' | grep -E '^[A-Za-z0-9._:/-]+$' | head -1
+  local all; all=$(connected_serials)
+  { grep ':' <<< "$all"; grep -E '\._tcp$' <<< "$all"; } | head -1
 }
-# Serial of the connected WiFi device at this IP, whatever port it uses.
+# Serial of the connected WiFi device at this IP, whatever port or name it uses.
 wifi_device_at() {
-  adbw devices 2>/dev/null | head -c 65536 | awk -v h="$1" 'NR>1 && $2=="device" && index($1, h ":")==1 {print $1; exit}'
+  local s all
+  all=$(connected_serials)
+  s=$(awk -v h="$1" 'index($1, h ":")==1 {print $1; exit}' <<< "$all")
+  [ -n "$s" ] && { printf '%s' "$s"; return; }
+  while read -r s; do
+    case "$s" in *._tcp) [ "$(net_host "$s")" = "$1" ] && { printf '%s' "$s"; return; } ;; esac
+  done <<< "$all"
+}
+# "NAME IP:PORT" lines for every mDNS service of this type on the network.
+# Asks adb first; falls back to avahi-browse for an adb built without mDNS (or
+# one that has not seen the service yet). Empty when nothing is advertised.
+mdns_services() {
+  local type="$1" out=""
+  out=$(adbw mdns services 2>/dev/null | head -c 65536 \
+    | awk -v t="$type" '$2==t {print $1, $3}')
+  if [ -z "$out" ] && [ -z "${MDNS_ADB_ONLY:-}" ] && command -v avahi-browse >/dev/null 2>&1; then
+    out=$(timeout 6 avahi-browse -rpt "$type" 2>/dev/null | head -c 65536 \
+      | awk -F';' '$1=="=" && $3=="IPv4" {print $4, $8 ":" $9}' | sort -u)
+  fi
+  printf '%s\n' "$out" | grep -E '^[A-Za-z0-9._-]{1,64} ([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}$'
 }
 # IP:PORT advertised over mDNS by Android's Wireless debugging (random TLS port)
-# for this IP. Empty when nothing is advertised or adb was built without mDNS.
+# for this IP. Empty when nothing is advertised or no mDNS source is available.
 tls_endpoint_at() {
-  adbw mdns services 2>/dev/null | head -c 65536 \
-    | awk -v h="$1" '$2=="_adb-tls-connect._tcp" && index($3, h ":")==1 {print $3; exit}' \
-    | grep -E '^[0-9.]+:[0-9]{1,5}$'
+  mdns_services _adb-tls-connect._tcp \
+    | awk -v h="$1" 'index($2, h ":")==1 {print $2; exit}'
 }
 any_device() {
   local u w
@@ -176,8 +224,8 @@ emit_status_json() {
     w=$(printf '%s' "$res" | cut -d x -f1 | head -c 8)
     h=$(printf '%s' "$res" | cut -d x -f2 | head -c 8)
   fi
-  printf '{"connected":%s,"ip":%s,"model":%s,"battery":%s,"w":%s,"h":%s}' \
-    "$(jstr "$connected")" "$(jstr "$ip")" "$(jstr "$model")" "$(jstr "$battery")" "$(jstr "$w")" "$(jstr "$h")"
+  printf '{"connected":%s,"ip":%s,"serial":%s,"model":%s,"battery":%s,"w":%s,"h":%s}' \
+    "$(jstr "$connected")" "$(jstr "$ip")" "$(jstr "$dev")" "$(jstr "$model")" "$(jstr "$battery")" "$(jstr "$w")" "$(jstr "$h")"
 }
 
 cmd_status() {
@@ -186,8 +234,12 @@ cmd_status() {
   local target="$serial"
   [ -z "$target" ] && target=$(any_device)
   [ -z "$target" ] && { printf '%s' '{"connected":"none","ip":"","model":"","battery":""}'; return; }
-  local transport="usb"; case "$target" in *:*) transport="wifi";; esac
-  local ip="$target"; [ "$transport" = "wifi" ] && ip="${target%:*}"
+  local transport="usb" ip="$target" host
+  if is_net_serial "$target"; then
+    transport="wifi"
+    host=$(net_host "$target")
+    [ -n "$host" ] && ip="$host"
+  fi
   emit_status_json "$transport" "$ip" "$target"
 }
 
@@ -226,7 +278,7 @@ cmd_connect() {
       if adbw connect "$target" 2>&1 | grep -qi connected; then
         wifi_status_at "$host"; return
       fi
-      printf '%s' '{"connected":"none","error":"Wireless debugging refused the connection; pair the phone first (adb pair)"}'
+      printf '%s' '{"connected":"none","needs_pairing":true,"error":"Phone found but not paired"}'
       return
     fi
     target=$(wifi_target "$ip")
@@ -260,7 +312,10 @@ cmd_wake() {
 }
 
 cmd_disconnect() {
-  adbw disconnect >/dev/null 2>&1
+  local serial; serial=$(coerce_serial "$(take_serial "$@")")
+  # One network device when asked for it; otherwise every network device.
+  if [ -n "$serial" ] && is_net_serial "$serial"; then adbw disconnect "$serial" >/dev/null 2>&1
+  else adbw disconnect >/dev/null 2>&1; fi
   if [ -f "$SCRCPY_PID_FILE" ]; then
     local pid
     pid=$(io_read "$SCRCPY_PID_FILE" 32 2>/dev/null | tr -d ' \n' | grep -E '^[0-9]+$')
@@ -373,25 +428,299 @@ cmd_open() {
   exit 1
 }
 
-cmd_devices() {
-  adbw start-server >/dev/null 2>&1
-  local raw out="[" first=1 line serial transport model
+# Connected devices, one per line: SERIAL|TRANSPORT|MODEL|HOST (HOST only for
+# network devices). TRANSPORT is usb, wifi, or dup for the second listing of a
+# phone that is already there as ip:port.
+device_lines() {
+  local raw line serial transport model host
   raw=$(adbw devices -l 2>/dev/null | head -c 65536 | awk 'NR>1 && $2=="device"')
   while read -r line; do
     [ -z "$line" ] && continue
     serial=$(printf '%s' "$line" | awk '{print $1}')
     valid_serial "$serial" || continue
-    case "$serial" in
-      *:*) transport="wifi" ;;
-      *)   transport="usb" ;;
-    esac
-    model=$(printf '%s' "$line" | grep -oE 'model:[^ ]+' | head -1 | sed 's/model://')
+    transport="usb"; host=""
+    if is_net_serial "$serial"; then
+      transport="wifi"
+      host=$(net_host "$serial")
+      # The same phone can be listed twice: once as ip:port and once under its
+      # mDNS service name. Keep the ip:port entry.
+      case "$serial" in *._tcp)
+        [ -n "$host" ] && awk -v h="$host" 'index($1, h ":")==1 {f=1} END {exit !f}' <<< "$raw" && transport="dup" ;;
+      esac
+    fi
+    model=$(printf '%s' "$line" | grep -oE 'model:[^ ]+' | head -1 | sed 's/model://' | tr -cd 'A-Za-z0-9._-' | head -c 64)
+    printf '%s|%s|%s|%s\n' "$serial" "$transport" "$model" "$host"
+  done <<< "$raw"
+}
+
+cmd_devices() {
+  adbw start-server >/dev/null 2>&1
+  local out="[" first=1 serial transport model host
+  while IFS='|' read -r serial transport model host; do
+    [ -z "$serial" ] || [ "$transport" = "dup" ] && continue
     [ "$first" -eq 0 ] && out="$out,"
     first=0
-    out="$out{\"serial\":$(jstr "$serial"),\"transport\":$(jstr "$transport"),\"name\":$(jstr "$model")}"
-  done <<< "$raw"
-  out="$out]"
-  printf '%s' "$out"
+    out="$out{\"serial\":$(jstr "$serial"),\"transport\":$(jstr "$transport"),\"name\":$(jstr "$model"),\"host\":$(jstr "$host")}"
+  done < <(device_lines)
+  printf '%s]' "$out"
+}
+
+# ── network device list ──────────────────────────────────────────────────────
+# mDNS instance name -> the device's own serial: "adb-SERIAL-xxxxxx" for
+# Wireless debugging, "adb-SERIAL" for the classic plain-TCP service.
+mdns_id() {
+  local id="${1#adb-}"
+  [ "$2" = "tls" ] && id="${id%-*}"
+  printf '%s' "$id"
+}
+known_name() {
+  [ -n "$2" ] && awk -F= -v k="$2" '$1==k {print $2; exit}' <<< "$1"
+}
+
+# Every network device worth showing: the ones adb is connected to, plus every
+# advertisement on the network — Wireless debugging (_adb-tls-connect._tcp, TLS)
+# and classic adb over TCP (_adb._tcp, unencrypted). Nothing is filtered out.
+#   {serial, endpoint, host, name, connected, secure}
+# serial is empty for a device that is only advertised.
+cmd_netlist() {
+  adbw start-server >/dev/null 2>&1
+  local tls plain names newnames out="[" first=1
+  local serial transport model host ep secure name id mname
+  # This runs every few seconds while the panel is open. When adb's own mDNS
+  # works, an empty answer means "nothing advertised" (connected phones go
+  # quiet), so do not spend avahi's multi-second browse on it.
+  local MDNS_ADB_ONLY=""
+  adbw mdns check 2>/dev/null | head -c 4096 | grep -qi 'mdns daemon version' && MDNS_ADB_ONLY=1
+  tls=$(mdns_services _adb-tls-connect._tcp)
+  plain=$(mdns_services _adb._tcp)
+  names=$(io_read "$NAMES_FILE" 65536 2>/dev/null | grep -E '^[A-Za-z0-9._-]{1,64}=[A-Za-z0-9._-]{1,64}$' || true)
+  newnames="$names"
+  local hosts=" " eps=" " lines
+  lines=$(device_lines)
+
+  while IFS='|' read -r serial transport model host; do
+    [ "$transport" = "wifi" ] || continue
+    ep="$serial"; secure="true"; id=""
+    case "$serial" in
+      *._tcp)
+        mname="${serial%%._*}"
+        case "$serial" in
+          *._adb._tcp) secure="false"; id=$(mdns_id "$mname" plain)
+                       ep=$(awk -v n="$mname" '$1==n {print $2; exit}' <<< "$plain") ;;
+          *)           id=$(mdns_id "$mname" tls)
+                       ep=$(awk -v n="$mname" '$1==n {print $2; exit}' <<< "$tls") ;;
+        esac
+        [ -z "$ep" ] && ep="$host" ;;
+      *)
+        mname=$(awk -v e="$serial" '$2==e {print $1; exit}' <<< "$tls")
+        if [ -n "$mname" ]; then id=$(mdns_id "$mname" tls)
+        else
+          mname=$(awk -v e="$serial" '$2==e {print $1; exit}' <<< "$plain")
+          if [ -n "$mname" ]; then secure="false"; id=$(mdns_id "$mname" plain)
+          elif [ "${serial##*:}" = "$ADB_PORT" ]; then secure="false"; fi
+        fi
+        # mDNS goes quiet for a connected phone; its second listing still
+        # carries the name, and failing that the phone knows its own serial.
+        [ -z "$id" ] && id=$(awk -F'|' -v h="$host" '$2=="dup" && $4==h {sub(/\._.*/, "", $1); sub(/^adb-/, "", $1); sub(/-[^-]*$/, "", $1); print $1; exit}' <<< "$lines")
+        [ -z "$id" ] && id=$(adbw -s "$serial" shell getprop ro.serialno 2>/dev/null </dev/null | head -c 128 | tr -cd 'A-Za-z0-9._-' | head -c 64) ;;
+    esac
+    if [ -n "$id" ] && [ -n "$model" ] && [ "$(known_name "$newnames" "$id")" != "$model" ]; then
+      newnames=$(printf '%s\n%s=%s' "$(grep -v -E "^${id//./\\.}=" <<< "$newnames")" "$id" "$model" | grep -v '^$')
+    fi
+    name="$model"; [ -z "$name" ] && name="${id:-$serial}"
+    [ -n "$host" ] && [ "$secure" = "true" ] && hosts="$hosts$host "
+    eps="$eps$ep "
+    [ "$first" -eq 0 ] && out="$out,"
+    first=0
+    out="$out{\"serial\":$(jstr "$serial"),\"endpoint\":$(jstr "$ep"),\"host\":$(jstr "$host"),\"name\":$(jstr "$name"),\"connected\":true,\"secure\":$secure}"
+  done <<< "$lines"
+
+  local kind list
+  for kind in tls plain; do
+    list="$tls"; secure="true"
+    [ "$kind" = "plain" ] && { list="$plain"; secure="false"; }
+    while read -r mname ep; do
+      [ -z "$mname" ] && continue
+      host="${ep%:*}"
+      case "$eps" in *" $ep "*) continue ;; esac
+      # A connected Wireless debugging device re-advertises under the same host.
+      [ "$kind" = "tls" ] && case "$hosts" in *" $host "*) continue ;; esac
+      id=$(mdns_id "$mname" "$kind")
+      name=$(known_name "$newnames" "$id"); [ -z "$name" ] && name="$id"
+      eps="$eps$ep "
+      [ "$first" -eq 0 ] && out="$out,"
+      first=0
+      out="$out{\"serial\":\"\",\"endpoint\":$(jstr "$ep"),\"host\":$(jstr "$host"),\"name\":$(jstr "$name"),\"connected\":false,\"secure\":$secure}"
+    done <<< "$list"
+  done
+
+  if [ "$newnames" != "$names" ]; then
+    mkdir -p "$CONFIG_DIR"
+    printf '%s\n' "$newnames" | tail -n 200 | io_write "$NAMES_FILE"
+  fi
+  printf '%s]' "$out"
+}
+
+# connect-net IP:PORT — connect to exactly this endpoint (a row of the network
+# list, or a typed address with a port). Never touches USB and never opens a
+# port on the device. Prints the status JSON plus saved_ip (what was remembered
+# as the WiFi device), or connected:none with an error.
+cmd_connect_net() {
+  local ep="${1:-}" host out state="" tlsep save
+  valid_ip "$ep" && case "$ep" in *:*) true ;; *) false ;; esac \
+    || { printf '%s' '{"connected":"none","error":"Address must be ip:port"}'; return; }
+  adbw start-server >/dev/null 2>&1
+  host="${ep%%:*}"
+  tlsep=$(tls_endpoint_at "$host")
+  out=$(adbw connect "$ep" 2>&1 | head -c 4096)
+  if grep -qi 'connected to' <<< "$out"; then
+    for _ in 1 2 3 4 5 6; do
+      state=$(adbw devices 2>/dev/null | head -c 65536 | awk -v e="$ep" '$1==e {print $2; exit}')
+      [ "$state" = "device" ] && break
+      sleep 0.5
+    done
+  fi
+  if [ "$state" = "device" ]; then
+    save="$ep"; [ "$tlsep" = "$ep" ] && save="$host"
+    cfg_set wifi_ip "$save"
+    cfg_set mode wifi
+    out=$(cmd_status --serial "$ep")
+    printf '{"saved_ip":%s,%s' "$(jstr "$save")" "${out#\{}"
+    return
+  fi
+  if [ "$state" = "unauthorized" ]; then
+    printf '%s' '{"connected":"none","error":"Accept the “Allow USB debugging?” prompt on the device, then try again"}'
+  elif [ "$tlsep" = "$ep" ]; then
+    printf '%s' '{"connected":"none","needs_pairing":true,"error":"Device found but not paired"}'
+  else
+    printf '%s' '{"connected":"none","error":"Could not connect"}'
+  fi
+}
+
+# ── Wireless debugging pairing (Android 11+) ─────────────────────────────────
+# JSON array of {name, endpoint} for one mDNS service type.
+services_json() {
+  local out="[" first=1 name ep
+  while read -r name ep; do
+    [ -z "$name" ] && continue
+    [ "$first" -eq 0 ] && out="$out,"
+    first=0
+    out="$out{\"name\":$(jstr "$name"),\"endpoint\":$(jstr "$ep")}"
+  done < <(mdns_services "$1")
+  printf '%s]' "$out"
+}
+
+# What the pairing guide needs to know: which mDNS source works, whether a QR
+# can be drawn, which phones have Wireless debugging on ("connect") and which
+# have a pairing screen open ("pairing").
+cmd_discover() {
+  adbw start-server >/dev/null 2>&1
+  local mdns="none" qr="false"
+  if adbw mdns check 2>/dev/null | head -c 4096 | grep -qi 'mdns daemon version'; then mdns="adb"
+  elif command -v avahi-browse >/dev/null 2>&1; then mdns="avahi"; fi
+  command -v qrencode >/dev/null 2>&1 && qr="true"
+  printf '{"mdns":%s,"qrencode":%s,"connect":%s,"pairing":%s}' \
+    "$(jstr "$mdns")" "$qr" \
+    "$(services_json _adb-tls-connect._tcp)" "$(services_json _adb-tls-pairing._tcp)"
+}
+
+# Pair with the phone's pairing service. The secret (six-digit code or QR
+# password) is fed to adb on stdin so it never shows up in a process list.
+PAIR_OUT=""
+do_pair() {
+  local ep="$1" secret="$2"
+  PAIR_OUT=$(printf '%s\n' "$secret" | timeout 30 adb pair "$ep" 2>&1 | head -c 4096 | tr -d '\r')
+  grep -q 'Successfully paired' <<< "$PAIR_OUT"
+}
+
+# After a successful pairing: connect over the phone's Wireless debugging port,
+# remember it as the WiFi phone, and print the status JSON (plus paired:true).
+# adb may connect on its own once paired, so look for that before dialling.
+after_pair() {
+  local host="$1" extra="${2:-}" target="" ep s
+  for _ in 1 2 3 4 5 6; do
+    target=$(wifi_device_at "$host")
+    [ -n "$target" ] && break
+    ep=$(tls_endpoint_at "$host")
+    [ -n "$ep" ] && adbw connect "$ep" >/dev/null 2>&1
+    target=$(wifi_device_at "$host")
+    [ -n "$target" ] && break
+    sleep 2
+  done
+  cfg_set wifi_ip "$host"
+  cfg_set mode wifi
+  if [ -z "$target" ]; then
+    printf '{%s"paired":true,"connected":"none","ip":%s,"error":"Paired, but could not connect yet — press Connect"}\n' "$extra" "$(jstr "$host")"
+    return
+  fi
+  s=$(cmd_status --serial "$target")
+  printf '{%s"paired":true,%s\n' "$extra" "${s#\{}"
+}
+
+pair_error() {
+  local extra="${1:-}" msg="Pairing failed"
+  case "$PAIR_OUT" in
+    *"Wrong password"*|*"wrong password"*) msg="Wrong pairing code — check the phone and try again" ;;
+    *"protocol fault"*|*"Unable to start pairing client"*|*"refused"*|*"failed to connect"*) msg="The phone's pairing screen is closed — open it again" ;;
+  esac
+  printf '{%s"paired":false,"connected":"none","error":%s}\n' "$extra" "$(jstr "$msg")"
+}
+
+# pair-code IP:PORT   (six-digit code on stdin)
+cmd_pair_code() {
+  local ep="${1:-}" code=""
+  valid_ip "$ep" && case "$ep" in *:*) true ;; *) false ;; esac \
+    || { printf '%s\n' '{"paired":false,"connected":"none","error":"Pairing address must be ip:port"}'; return; }
+  IFS= read -r -n 16 code || true
+  [[ "$code" =~ ^[0-9]{6}$ ]] \
+    || { printf '%s\n' '{"paired":false,"connected":"none","error":"The pairing code is six digits"}'; return; }
+  adbw start-server >/dev/null 2>&1
+  if do_pair "$ep" "$code"; then after_pair "${ep%%:*}"; else pair_error; fi
+}
+
+rand_token() { LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom 2>/dev/null | head -c "$1"; }
+
+# pair-qr: prints one JSON object per line as the pairing progresses.
+#   {"state":"qr","rows":[...]}   the QR to show, as rows of 0/1 modules
+#   {"state":"found",...}         the phone scanned it and opened its pairing port
+#   {"state":"done",...}          final result, same fields as pair-code
+#   {"state":"timeout"}           nobody scanned it in time
+# The QR carries a one-off service name and password; the phone then advertises
+# a pairing service under that name, which is how we know where to pair. Both
+# live only in this process — never on disk and never in argv.
+cmd_pair_qr() {
+  command -v qrencode >/dev/null 2>&1 \
+    || { printf '%s\n' '{"state":"done","paired":false,"connected":"none","error":"qrencode is not installed"}'; return; }
+  adbw start-server >/dev/null 2>&1
+  local name pass ascii line row col rows="" first=1
+  name="omadroid-$(rand_token 8)"
+  pass=$(rand_token 12)
+  [ ${#name} -eq 17 ] && [ ${#pass} -eq 12 ] \
+    || { printf '%s\n' '{"state":"done","paired":false,"connected":"none","error":"Could not generate a pairing secret"}'; return; }
+  # ASCII output uses two characters per module; collapse each pair to 0/1.
+  ascii=$(printf 'WIFI:T:ADB;S:%s;P:%s;;' "$name" "$pass" | qrencode --type ASCII --margin 4 --output - 2>/dev/null)
+  [ -n "$ascii" ] \
+    || { printf '%s\n' '{"state":"done","paired":false,"connected":"none","error":"Could not generate the QR code"}'; return; }
+  while IFS= read -r line; do
+    row=""
+    for ((col = 0; col < ${#line}; col += 2)); do
+      [[ ${line:col:2} == *#* ]] && row+="1" || row+="0"
+    done
+    [ "$first" -eq 0 ] && rows+=","
+    first=0
+    rows+="\"$row\""
+  done <<< "$ascii"
+  printf '{"state":"qr","rows":[%s]}\n' "$rows"
+
+  local ep="" deadline=$((SECONDS + 120))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    ep=$(mdns_services _adb-tls-pairing._tcp | awk -v n="$name" '$1==n {print $2; exit}')
+    [ -n "$ep" ] && break
+    sleep 2
+  done
+  [ -z "$ep" ] && { printf '%s\n' '{"state":"timeout"}'; return; }
+  printf '{"state":"found","endpoint":%s}\n' "$(jstr "$ep")"
+  if do_pair "$ep" "$pass"; then after_pair "${ep%%:*}" '"state":"done",'; else pair_error '"state":"done",'; fi
 }
 
 cmd_config() {
@@ -528,10 +857,12 @@ case "${1:-status}" in
   status)     shift; cmd_status "$@" ;;
   connect)    shift; cmd_connect "$@" ;;
   wake)       shift; cmd_wake "$@" ;;
-  disconnect) cmd_disconnect ;;
+  disconnect) shift; cmd_disconnect "$@" ;;
   open)       shift; cmd_open "$@" ;;
   preview)    shift; cmd_preview "$@" ;;
   devices)    cmd_devices ;;
+  netlist)    cmd_netlist ;;
+  connect-net) shift; cmd_connect_net "$@" ;;
   input)      shift; cmd_input "$@" ;;
   swipe)      shift; cmd_swipe "$@" ;;
   save)       shift; cmd_save "$@" ;;
@@ -540,5 +871,8 @@ case "${1:-status}" in
   toggles)    shift; cmd_toggles "$@" ;;
   toggle)     shift; cmd_toggle "$@" ;;
   config)     shift; cmd_config "$@" ;;
-  *)          echo '{"error":"unknown command"}'; exit 1 ;;
+  discover)   cmd_discover ;;
+  pair-code)  shift; cmd_pair_code "$@" ;;
+  pair-qr)    cmd_pair_qr ;;
+  *)         echo '{"error":"unknown command"}'; exit 1 ;;
 esac
